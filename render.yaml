@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: local-spreads
+    runtime: python
+    plan: starter
+    buildCommand: "true"
+    startCommand: python3 app.py
+    healthCheckPath: /health
+    envVars:
+      - key: ADMIN_PASSWORD
+        generateValue: true
+      - key: DATABASE_PATH
+        value: /data/local_spreads.db
+      - key: UPLOAD_DIR
+        value: /data/uploads
+    disk:
+      name: local-spreads-data
+      mountPath: /data
+      sizeGB: 1
