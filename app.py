@@ -34,7 +34,15 @@ ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "localspreads-admin")
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
 BASE_URL = os.environ.get("BASE_URL", "https://localspreads.com").rstrip("/")
-DEMO_PAYMENTS = not STRIPE_SECRET_KEY
+PAYMENT_LINKS = {  # public Stripe Payment Link URLs (not secrets)
+    "banner": os.environ.get("STRIPE_LINK_BANNER",
+        "https://buy.stripe.com/fZu00kaIXaL6d5lesR6Ri0b"),
+    "special": os.environ.get("STRIPE_LINK_SPECIAL",
+        "https://buy.stripe.com/3cI7sMg3h2eAaXdfwV6Ri0c"),
+    "yearly": os.environ.get("STRIPE_LINK_YEARLY",
+        "https://buy.stripe.com/5kQfZi9EPh2G1mH8ZJ6Ri0d"),
+}
+DEMO_PAYMENTS = not (STRIPE_SECRET_KEY or all(PAYMENT_LINKS.values()))
 
 PRICES = {  # cents
     "food": 500, "drink": 500, "banner": 900, "yearly": 9900,
@@ -998,10 +1006,16 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_body("Order not found.", status=404)
                 if order["status"] == "paid":
                     return self.send_body(checkout_page(order))
-                try:
-                    url = create_stripe_checkout_session(order)
-                except RuntimeError as exc:
-                    return self.send_body(str(exc), status=502)
+                link_key = order["item_type"] if order["item_type"] in (
+                    "banner", "yearly") else "special"
+                if PAYMENT_LINKS.get(link_key):
+                    url = (f"{PAYMENT_LINKS[link_key]}"
+                           f"?client_reference_id={order['id']}")
+                else:
+                    try:
+                        url = create_stripe_checkout_session(order)
+                    except RuntimeError as exc:
+                        return self.send_body(str(exc), status=502)
                 return self.send_body("", status=303,
                                       extra={"Location": url})
             if path.startswith("/checkout/") and path.endswith("/confirm"):

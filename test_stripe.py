@@ -18,6 +18,8 @@ os.environ["DATABASE_PATH"] = os.path.join(_tmp, "test.db")
 os.environ["UPLOAD_DIR"] = os.path.join(_tmp, "uploads")
 os.environ.pop("STRIPE_SECRET_KEY", None)
 os.environ.pop("STRIPE_WEBHOOK_SECRET", None)
+for _k in ("STRIPE_LINK_BANNER", "STRIPE_LINK_SPECIAL", "STRIPE_LINK_YEARLY"):
+    os.environ[_k] = ""
 
 import app  # noqa: E402
 
