@@ -57,7 +57,8 @@ _, special_order = app.submit("food", {
 sorder = app.order_summary(special_order)
 params = app.stripe_checkout_params(sorder)
 check("params: mode/amount/currency",
-      params["mode"] == "payment"
+      params["mode"] == "subscription"
+      and params["line_items[0][price_data][recurring][interval]"] == "week"
       and params["line_items[0][price_data][unit_amount]"] == "500"
       and params["line_items[0][price_data][currency]"] == "usd")
 check("params: order ref in metadata + client_reference_id",
@@ -233,6 +234,85 @@ status, _ = app.handle_stripe_webhook(ev, signed(ev))
 plan = app.rows("SELECT * FROM yearly_plans WHERE id=?", (plan["id"],))[0]
 check("subscription.deleted cancels plan",
       status == 200 and plan["status"] == "cancelled")
+
+
+# --- recurring weekly banner + special -----------------------------------
+def sub_checkout(order_id, amount, sub, cus="cus_W"):
+    ev = json.dumps({"type": "checkout.session.completed", "data": {"object": {
+        "id": "cs_" + sub, "payment_status": "paid", "mode": "subscription",
+        "amount_total": amount, "currency": "usd",
+        "client_reference_id": str(order_id), "metadata": {},
+        "subscription": sub, "customer": cus}}}).encode()
+    return app.handle_stripe_webhook(ev, signed(ev))
+
+def inv(sub, inv_id, amount, reason="subscription_cycle", period_end=None):
+    line = {"period": {"end": period_end}} if period_end else {}
+    ev = json.dumps({"type": "invoice.paid", "data": {"object": {
+        "id": inv_id, "subscription": sub, "amount_paid": amount,
+        "currency": "usd", "billing_reason": reason,
+        "lines": {"data": [line]}}}}).encode()
+    return app.handle_stripe_webhook(ev, signed(ev))
+
+_, b_order = app.submit("banner", {"headline": "Weekly banner",
+    "venue": "Test Bar", "city": "Grafton", "link_url": "https://example.com"})
+bparams = app.stripe_checkout_params(app.order_summary(b_order))
+check("banner API checkout is weekly subscription",
+      bparams["mode"] == "subscription"
+      and bparams["line_items[0][price_data][recurring][interval]"] == "week")
+status, _ = sub_checkout(b_order, 900, "sub_BANNER1")
+banner = app.rows("SELECT * FROM banners WHERE id=?",
+                  (app.order_summary(b_order)["item_id"],))[0]
+check("banner checkout stores subscription/customer, approved",
+      status == 200 and banner["status"] == "approved"
+      and banner["stripe_subscription_id"] == "sub_BANNER1"
+      and banner["stripe_customer_id"] == "cus_W")
+first_end = banner["end_date"]
+status, _ = inv("sub_BANNER1", "in_b_first", 900, "subscription_create")
+banner = app.rows("SELECT * FROM banners WHERE id=?", (banner["id"],))[0]
+check("banner first invoice no double-extend",
+      status == 200 and banner["end_date"] == first_end)
+status, _ = inv("sub_BANNER1", "in_b_bad", 500)
+check("banner renewal wrong amount rejected", status == 400)
+status, out = inv("sub_BANNER1", "in_b_renew", 900)  # fallback +7
+banner = app.rows("SELECT * FROM banners WHERE id=?", (banner["id"],))[0]
+import datetime as _d2
+exp = (_d2.date.fromisoformat(first_end) + _d2.timedelta(days=7)).isoformat()
+check("banner renewal fallback extends end_date +7",
+      status == 200 and banner["end_date"] == exp)
+status, out = inv("sub_BANNER1", "in_b_renew", 900)
+check("banner duplicate invoice no-op",
+      status == 200 and out.get("duplicate") is True)
+ev = json.dumps({"type": "customer.subscription.deleted",
+                 "data": {"object": {"id": "sub_BANNER1"}}}).encode()
+status, _ = app.handle_stripe_webhook(ev, signed(ev))
+banner = app.rows("SELECT * FROM banners WHERE id=?", (banner["id"],))[0]
+check("banner subscription.deleted cancels",
+      status == 200 and banner["status"] == "cancelled")
+
+_, d_order = app.submit("drink", {"headline": "$3 wells",
+    "venue": "Test Bar", "city": "Grafton"})
+status, _ = sub_checkout(d_order, 500, "sub_DRINK1")
+listing = app.rows("SELECT * FROM listings WHERE id=?",
+                   (app.order_summary(d_order)["item_id"],))[0]
+check("special checkout stores subscription, approved",
+      status == 200 and listing["status"] == "approved"
+      and listing["stripe_subscription_id"] == "sub_DRINK1")
+status, _ = inv("sub_DRINK1", "in_d_bad", 900)
+check("special renewal wrong amount rejected", status == 400)
+pend = int(_dt.datetime(2028, 6, 1, tzinfo=_dt.timezone.utc).timestamp())
+status, _ = inv("sub_DRINK1", "in_d_renew", 500, period_end=pend)
+listing = app.rows("SELECT * FROM listings WHERE id=?", (listing["id"],))[0]
+check("special renewal extends to period end",
+      status == 200 and listing["end_date"] in ("2028-05-31", "2028-06-01"))
+ev = json.dumps({"type": "customer.subscription.deleted",
+                 "data": {"object": {"id": "sub_DRINK1"}}}).encode()
+app.handle_stripe_webhook(ev, signed(ev))
+listing = app.rows("SELECT * FROM listings WHERE id=?", (listing["id"],))[0]
+check("special subscription.deleted cancels", listing["status"] == "cancelled")
+home2 = app.homepage()
+check("weekly recurring copy present",
+      "$9/week, renews until cancelled" in home2
+      and "$5/week, renews until cancelled" in home2)
 
 # --- category tabs are clean ---------------------------------------------
 home = app.homepage()

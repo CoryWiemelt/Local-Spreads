@@ -36,9 +36,10 @@ file to reseed from scratch. Uploaded photos land in `uploads/`.
 - List or advertise (prices shown before checkout):
   - Add a restaurant/bar — Free · Add a band — Free · Post a live show — Free
     (go live immediately)
-  - Food special — $5 / 7 days · Drink special — $5 / 7 days
-  - Top banner — **$9 / 7 days** · Yearly business plan — $99 / year
-    **recurring until cancelled**, unlimited specials & shows for one venue
+  - Food special — $5/week · Drink special — $5/week
+  - Top banner — **$9/week** · Yearly business plan — $99/year
+    All paid items are **subscriptions, recurring until cancelled**
+    (yearly = unlimited specials & shows for one venue)
   - Paid items publish only after payment is confirmed (or admin approval).
   - Specials/banners auto-hide after their end date; yearly plans record an
     expiry date.
@@ -55,7 +56,7 @@ file to reseed from scratch. Uploaded photos land in `uploads/`.
 | `STRIPE_SECRET_KEY` | _(unset)_ | Presence switches payments out of demo mode |
 | `STRIPE_WEBHOOK_SECRET` | _(unset)_ | Verifies Stripe webhook signatures; required to take payments |
 | `BASE_URL` | `https://localspreads.com` | Public URL for Stripe success/cancel redirects |
-| `STRIPE_LINK_BANNER` / `STRIPE_LINK_SPECIAL` | live Payment Links | Public $9 / $5 Payment Link URLs |
+| `STRIPE_LINK_BANNER` / `STRIPE_LINK_SPECIAL` | one-time links (replace!) | Must point to **subscription** Payment Links: $9/week banner, $5/week special, recurring until cancelled |
 | `STRIPE_LINK_YEARLY` | one-time $99 link (replace!) | Must point to a **subscription** Payment Link: $99/year recurring until cancelled |
 
 ## Payments: Stripe Checkout (wired, keys pending)
@@ -127,33 +128,36 @@ Tests (fake secret, stubbed HTTP, no network): `python3 test_stripe.py`.
 - Email receipts/notifications; image resizing for uploads.
 - Rate limiting is a simple per-IP brake; add a CAPTCHA if spam shows up.
 
-## Recurring yearly plan (subscription)
+## Recurring subscriptions (all paid items)
 
-The yearly plan is a subscription, not a one-time charge. Code support
-(2027-01-01):
+Banner ($9/week), specials ($5/week), and yearly plan ($99/year) are all
+subscriptions until cancelled. Code support (2027-01-01):
 
-- `STRIPE_LINK_YEARLY` must be a Stripe **subscription** Payment Link
-  ($99/year, recurring). The app appends `?client_reference_id=<order_id>`
+- `STRIPE_LINK_BANNER` / `STRIPE_LINK_SPECIAL` / `STRIPE_LINK_YEARLY`
+  must be Stripe **subscription** Payment Links ($9/week, $5/week,
+  $99/year). The app appends `?client_reference_id=<order_id>`
   exactly as for the other links; Stripe carries that onto the Checkout
   Session. (The secret-key API fallback also creates a subscription
-  session for yearly orders: `mode=subscription`, yearly recurring price.)
+  sessions: `mode=subscription`, weekly/yearly recurring price.)
 - Webhook events the endpoint must subscribe to:
   `checkout.session.completed`, `invoice.paid`,
   `customer.subscription.deleted`.
   - `checkout.session.completed` confirms the order, stores
-    `stripe_subscription_id` / `stripe_customer_id` on the plan, and sets
-    expiry to payment date + 365 days.
+    `stripe_subscription_id` / `stripe_customer_id` on the item
+    (banner/listing/yearly plan), and dates run from payment
+    (weekly: +6 days end; yearly expiry +365 days).
   - `invoice.paid` with `billing_reason=subscription_cycle` is a renewal.
     Invoices have no `client_reference_id`, so the plan is matched by the
-    stored subscription id; expiry extends to the invoice line period
-    end. The first invoice (`subscription_create`) does not double-extend,
+    stored subscription id; end date/expiry extends to the invoice line
+    period end (fallback +7 days weekly / +365 yearly). Amount/currency
+    validated per item kind. The first invoice (`subscription_create`) does not double-extend,
     and duplicate delivery of an invoice is a no-op (`last_invoice_id`).
-  - `customer.subscription.deleted` marks the plan `cancelled`. Cancelling
+  - `customer.subscription.deleted` marks the item `cancelled` (hidden). Cancelling
     at period end keeps the plan approved until Stripe ends it, which is
     when this event fires.
 - Customers cancel through Stripe (customer portal / receipt links /
   dashboard) — there is no in-app cancel button yet.
-- Still to do outside the code: create the $99/year subscription Payment
-  Link in Stripe, set `STRIPE_LINK_YEARLY` to it in Render, add the two
-  extra webhook events above to the existing endpoint, and deactivate the
-  old one-time $99 link so nobody buys the non-recurring version.
+- Still to do outside the code: create $9/week + $5/week subscription
+  Payment Links in Stripe, swap `STRIPE_LINK_BANNER`/`STRIPE_LINK_SPECIAL`
+  defaults (or Render env), ensure webhook has the three events above,
+  and deactivate old one-time links.
