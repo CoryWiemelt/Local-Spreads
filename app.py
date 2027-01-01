@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Local Spreads — local restaurants, specials, live music, places to stay, bands.
+"""Local Spreads — restaurants, specials, live music, stays, services, shops, bands.
 
 Python 3.12 standard library only (http.server + sqlite3). No pip installs.
 Run:  python3 app.py            (PORT env var, default 8000)
@@ -194,6 +194,8 @@ def public_data():
         "listings": listings,
         "venues": rows("SELECT * FROM venues WHERE status='approved' AND kind='restaurant' ORDER BY city,name"),
         "stays": rows("SELECT * FROM venues WHERE status='approved' AND kind='stay' ORDER BY city,name"),
+        "services": rows("SELECT * FROM venues WHERE status='approved' AND kind='service' ORDER BY city,name"),
+        "shops": rows("SELECT * FROM venues WHERE status='approved' AND kind='shop' ORDER BY city,name"),
         "bands": rows("SELECT * FROM bands WHERE status='approved' ORDER BY name"),
         "shows": [l for l in listings if l["kind"] == "show"],
         "today": today,
@@ -254,7 +256,8 @@ def submit(kind, f):
             cur = conn.execute(
                 "INSERT INTO venues(name,kind,category,city,state,address,phone,website,description,photo)"
                 " VALUES(?,?,?,?,?,?,?,?,?,?)",
-                (name, "stay" if f.get("venue_kind") == "stay" else "restaurant",
+                (name, f.get("venue_kind") if f.get("venue_kind") in
+                 ("restaurant", "stay", "service", "shop") else "restaurant",
                  clean(f.get("category"), 80), city, state, clean(f.get("address"), 160),
                  clean(f.get("phone"), 40), clean(f.get("website"), 300),
                  clean(f.get("description"), 1000), photo))
@@ -517,7 +520,8 @@ padding:8px 16px;cursor:pointer;font-weight:600}
 .badge{display:inline-block;font-size:11px;font-weight:800;letter-spacing:1.5px;
 padding:4px 10px;border-radius:999px;color:#141210}
 .b-drink{background:#b79ced}.b-show{background:#5fd0b7}.b-food{background:#f5a83d}
-.b-stay{background:#93a7bb}.b-cat{background:#3a332a;color:#e8dfcc}
+.b-stay{background:#93a7bb}.b-service{background:#e08a5f}.b-shop{background:#7fb069}
+.b-cat{background:#3a332a;color:#e8dfcc}
 .card img{width:100%;border-radius:12px;margin-bottom:10px}
 .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
 .heart{background:none;border:0;font-size:22px;cursor:pointer;color:#8a7d64}
@@ -572,9 +576,11 @@ function detailListing(id){const l=DATA.listings.find(x=>x.id===id);if(!l)return
  <div class="row"><a class="btn solid" target="_blank" rel="noopener"
  href="${directions(l.venue,l.address,l.city,l.state)}">Get Directions</a>
  <button class="btn" onclick="copyLink()">Copy link</button></div>`);}
-function detailVenue(id){const v=[...DATA.venues,...DATA.stays].find(x=>x.id===id);if(!v)return;
+function venueBadge(v){return v.kind==='stay'?'b-stay':v.kind==='service'?'b-service':v.kind==='shop'?'b-shop':'b-cat';}
+function allVenues(){return [...DATA.venues,...DATA.stays,...(DATA.services||[]),...(DATA.shops||[])];}
+function detailVenue(id){const v=allVenues().find(x=>x.id===id);if(!v)return;
  openModal(`${v.photo?`<img src="${esc(v.photo)}" style="width:100%;border-radius:12px">`:''}
- <span class="badge ${v.kind==='stay'?'b-stay':'b-cat'}">${esc(v.category||'')}</span>
+ <span class="badge ${venueBadge(v)}">${esc(v.category||v.kind)}</span>
  <h2>${esc(v.name)}</h2><p class="muted">${esc(v.address)} · ${esc(v.city)}, ${esc(v.state)}
  ${v.phone?' · '+esc(v.phone):''}</p><p>${esc(v.description)}</p>
  <div class="row"><a class="btn solid" target="_blank" rel="noopener"
@@ -595,7 +601,7 @@ function listingCard(l){const[b,cls]=BADGE[l.kind];
  <p>${esc(l.details)}</p><p class="muted">${when(l)}</p>
  <div class="row"><button class="btn" onclick="detailListing(${l.id})">Details</button></div></div>`;}
 function venueCard(v){return `<div class="card">${v.photo?`<img src="${esc(v.photo)}">`:''}
- <span class="badge ${v.kind==='stay'?'b-stay':'b-cat'}">${esc(v.category||'')}</span>
+ <span class="badge ${venueBadge(v)}">${esc(v.category||v.kind)}</span>
  <h3>${esc(v.name)}</h3><p class="muted">${esc(v.city)}, ${esc(v.state)}<br>${esc(v.address)}
  ${v.phone?'<br>'+esc(v.phone):''}</p>
  <div class="row"><button class="btn" onclick="detailVenue(${v.id})">Details</button>
@@ -620,7 +626,7 @@ function render(){
   <p>${esc(b.details)}</p><p class="muted">${esc(b.venue)} · ${esc(b.city)}, ${esc(b.state)}
   · ${fmtDate(b.start_date)} – ${fmtDate(b.end_date)}</p>`
  :`<div class="eyebrow">Your business here</div><h2>Put your special in the spotlight</h2>
-  <p>Promote your restaurant, bar, or event at the top of Local Spreads.</p>
+  <p>Promote your business or event at the top of Local Spreads.</p>
   <span class="btn">Advertise here</span>`;
  const el=$('content');
  if(tab==='discover'){
@@ -634,11 +640,15 @@ function render(){
     ['drink','Drink specials']].map(([v,t])=>`<button class="${catFilter===v?'on':''}"
     onclick="catFilter='${v}';render()">${t}</button>`).join('')}</div>
   <div class="grid">${items.map(listingCard).join('')||'<p class="muted">Nothing listed here yet.</p>'}</div>`;
- }else if(tab==='restaurants'||tab==='stays'){
-  const list=(tab==='restaurants'?DATA.venues:DATA.stays)
-    .filter(v=>matchQ(v.name,v.city,v.state,v.address,v.category));
-  el.innerHTML=`<h2 class="sec">${tab==='restaurants'?'Restaurants & bars':'Places to Stay'}</h2>
-  <div class="grid">${list.map(venueCard).join('')||'<p class="muted">No places found — try another town.</p>'}</div>`;
+ }else if(['restaurants','stays','services','shops'].includes(tab)){
+  const SRC={restaurants:[DATA.venues,'Restaurants & bars','No places found — try another town.'],
+   stays:[DATA.stays,'Places to Stay','No places found — try another town.'],
+   services:[DATA.services||[],'Local Services','No services listed yet — add your business free with List or advertise.'],
+   shops:[DATA.shops||[],'Shops','No shops listed yet — add your business free with List or advertise.']};
+  const[src,title,empty]=SRC[tab];
+  const list=src.filter(v=>matchQ(v.name,v.city,v.state,v.address,v.category,v.description));
+  el.innerHTML=`<h2 class="sec">${title}</h2>
+  <div class="grid">${list.map(venueCard).join('')||`<p class="muted">${query?'No matches — try another town.':empty}</p>`}</div>`;
  }else if(tab==='bands'){
   const list=DATA.bands.filter(b=>matchQ(b.name,b.genre,b.city,b.state));
   el.innerHTML=`<h2 class="sec">Find a band</h2>
@@ -647,7 +657,7 @@ function render(){
    i.focus();i.setSelectionRange(i.value.length,i.value.length)"></div>
   <div class="grid">${list.map(bandCard).join('')||'<p class="muted">No bands found.</p>'}</div>`;
  }else if(tab==='saved'){
-  const vs=[...DATA.venues,...DATA.stays].filter(v=>isSaved('venue',v.id));
+  const vs=allVenues().filter(v=>isSaved('venue',v.id));
   const bs=DATA.bands.filter(b=>isSaved('band',b.id));
   el.innerHTML=`<h2 class="sec">Saved</h2>`+((vs.length||bs.length)
    ?`<div class="grid">${vs.map(venueCard).join('')}${bs.map(bandCard).join('')}</div>`
@@ -663,7 +673,7 @@ load();
 
 JS_FORMS = r"""
 const OPTIONS=[
- ['venue','Add a restaurant or bar','Free'],['band','Add a band','Free'],
+ ['venue','Add a business','Free'],['band','Add a band','Free'],
  ['show','Post a live show','Free'],['food','Post a food special','$5.00 for 7 days'],
  ['drink','Post a drink special','$5.00 for 7 days'],
  ['banner','Advertise in the top banner','$9.00 for 7 days'],
@@ -682,11 +692,13 @@ function photoField(){return `<label>Photo (optional, 2 MB max)</label>
  <input type="file" id="photo" accept="image/*">`;}
 function showForm(kind){
  const F={
- venue:`<h2>Add a restaurant or bar</h2><p class="muted">Free listing.</p>
-  <label>Venue name *</label><input name="name" required maxlength="120">
+ venue:`<h2>Add a business</h2><p class="muted">Free listing.</p>
+  <label>Business name *</label><input name="name" required maxlength="120">
   <label>Type</label><select name="venue_kind"><option value="restaurant">Restaurant / bar</option>
-  <option value="stay">Place to stay</option></select>
-  <label>Category</label><input name="category" placeholder="Barbecue, Mexican, Hotel…" maxlength="80">
+  <option value="stay">Place to stay</option>
+  <option value="service">Local service (construction, plumbing, salon, auto…)</option>
+  <option value="shop">Shop / retail</option></select>
+  <label>Category</label><input name="category" placeholder="Barbecue, Hotel, Plumbing, Salon, Auto repair, Boutique…" maxlength="80">
   <label>City *</label><input name="city" required maxlength="80">${stateSelect()}
   <label>Address</label><input name="address" maxlength="160">
   <label>Phone</label><input name="phone" maxlength="40">
@@ -768,6 +780,8 @@ def homepage():
 <button data-tab="discover" onclick="setTab('discover')">Discover</button>
 <button data-tab="restaurants" onclick="setTab('restaurants')">Restaurants &amp; bars</button>
 <button data-tab="stays" onclick="setTab('stays')">Places to Stay</button>
+<button data-tab="services" onclick="setTab('services')">Services</button>
+<button data-tab="shops" onclick="setTab('shops')">Shops</button>
 <button data-tab="bands" onclick="setTab('bands')">Bands</button>
 <button data-tab="saved" onclick="setTab('saved')">Saved</button>
 <button class="pillbtn" onclick="listOrAdvertise()">+ List or advertise</button>
@@ -775,10 +789,10 @@ def homepage():
 <main>
 {banner_open}<div class="eyebrow">Your business here</div>
 <h2>Put your special in the spotlight</h2>{banner_close}
-<section class="hero"><div class="eyebrow">Restaurants · Specials · Live Music</div>
+<section class="hero"><div class="eyebrow">Restaurants · Specials · Live Music · Services · Shops</div>
 <h1>Find local restaurants, <span class="hl">daily specials, and live music.</span></h1>
 <p>Search any U.S. town for places to eat and drink, what's on special, who's playing,
-and where to stay.</p>
+where to stay, and local services and shops.</p>
 <div class="searchcard"><div class="eyebrow">Where to?</div>
 <h2 style="margin:6px 0">Search anywhere in the U.S.</h2>
 <input id="q" placeholder="City, state, or ZIP — try Grafton or Alton, IL"
