@@ -485,8 +485,8 @@ def handle_stripe_webhook(payload, signature_header):
 CSS = """
 *{box-sizing:border-box}body{margin:0;background:#141210;color:#f5efe4;
 font-family:-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif}
-a{color:#f5a83d}header{position:sticky;top:0;z-index:20;background:rgba(20,18,16,.96);
-border-bottom:1px solid #2c2721;padding:12px 16px}
+a{color:#f5a83d}header{position:sticky;top:0;z-index:20;background:#141210;
+border-bottom:1px solid #2c2721;padding:12px 16px;box-shadow:0 6px 18px rgba(0,0,0,.45)}
 .logo{font-size:28px;font-weight:900;letter-spacing:.5px}.logo .sp{color:#f5a83d}
 .logo .dot{color:#f5a83d}
 nav{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:10px}
@@ -496,7 +496,7 @@ nav button.on{color:#fff;border-bottom-color:#f5a83d}
 .pillbtn{margin-left:auto;background:none;border:1.5px solid #f5a83d;color:#f5a83d;
 border-radius:14px;padding:10px 16px;font-weight:700;cursor:pointer}
 main{max-width:980px;margin:0 auto;padding:16px}
-.banner{display:block;text-decoration:none;color:#f5efe4;border:1px solid #3a332a;
+.banner{position:relative;z-index:0;display:block;text-decoration:none;color:#f5efe4;border:1px solid #3a332a;
 border-radius:18px;padding:26px;margin:8px 0 22px;
 background:linear-gradient(120deg,#241a10,#171310 60%)}
 .banner h2{font-size:38px;margin:6px 0}.eyebrow{letter-spacing:3px;font-size:12px;
@@ -540,7 +540,13 @@ padding:16px;margin:8px 0;cursor:pointer;font-size:16px}
 .opt b{color:#f5a83d;white-space:nowrap}
 .close{float:right;background:none;border:0;color:#cfc6b4;font-size:24px;cursor:pointer}
 .err{color:#ff9c8a}.ok{color:#8fe3b0}.hp{display:none}
-@media(max-width:640px){.hero h1{font-size:38px}.banner h2{font-size:30px}}
+@media(max-width:640px){.hero h1{font-size:38px}.banner h2{font-size:30px}
+header{padding:10px 12px}.logo{font-size:24px}
+nav{flex-wrap:nowrap;overflow-x:auto;overflow-y:hidden;margin:8px -12px 0;
+padding:0 12px;scrollbar-width:none;-webkit-overflow-scrolling:touch}
+nav::-webkit-scrollbar{display:none}
+nav button{flex:0 0 auto;white-space:nowrap;padding:8px 10px}
+.pillbtn{flex:0 0 auto;white-space:nowrap;margin-left:6px;padding:8px 14px}}
 """
 
 JS = r"""
