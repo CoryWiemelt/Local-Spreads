@@ -49,27 +49,54 @@ file to reseed from scratch. Uploaded photos land in `uploads/`.
 | `ADMIN_PASSWORD` | `localspreads-admin` | **Local dev only — set a real one before deploying** |
 | `DATABASE_PATH` | `./local_spreads.db` | SQLite file location |
 | `STRIPE_SECRET_KEY` | _(unset)_ | Presence switches payments out of demo mode |
-| `STRIPE_WEBHOOK_SECRET` | _(unset)_ | For verifying Stripe webhooks |
+| `STRIPE_WEBHOOK_SECRET` | _(unset)_ | Verifies Stripe webhook signatures; required to take payments |
+| `BASE_URL` | `https://localspreads.com` | Public URL for Stripe success/cancel redirects |
 
-## Payments: demo mode now, Stripe next
+## Payments: Stripe Checkout (wired, keys pending)
 
 With no Stripe keys set, checkout is a clearly-marked **test mode**: the review
 page shows the total, "Due today: $0.00", and a Publish button. No payment
-details are collected and no charge is made. Orders are still recorded in the
-`orders` table with `provider='demo'`.
+details are collected and no charge is made. Orders are recorded with
+`provider='demo'`. This is the current live behavior until keys are added.
 
-To go live with Stripe (integration points are marked `TODO(stripe)` in
-`app.py`):
+With keys set, the flow is real Stripe Checkout (stdlib `urllib` only, no
+pip packages):
 
-1. Create a Stripe account / use Cory's existing one; get the secret key.
-2. In `checkout_page()`, when `STRIPE_SECRET_KEY` is set, create a Stripe
-   Checkout Session for the order amount with success/cancel URLs, and
-   redirect the buyer there.
-3. Implement `/stripe/webhook`: verify the `Stripe-Signature` header with
-   `STRIPE_WEBHOOK_SECRET`, and on `checkout.session.completed` call the
-   existing `confirm_order(order_id)` — it marks the order paid and activates
-   the special/banner/plan. Never activate from the success URL alone.
-4. Set both env vars on the host. Do not commit keys.
+1. Buyer submits a paid item (banner $9, special $5, yearly $99) and lands on
+   `/checkout/<order_id>`.
+2. "Pay with Stripe" POSTs to `/checkout/<order_id>/pay`, which creates a
+   Stripe Checkout Session server-side (`POST api.stripe.com/v1/checkout/sessions`,
+   amount from the order row/`PRICES`, order id in metadata +
+   `client_reference_id`, per-order idempotency key) and 303-redirects the
+   buyer to Stripe's hosted payment page.
+3. Stripe redirects back to `BASE_URL/checkout/<order_id>?success=1` (or
+   `?canceled=1`). The success page alone **never** activates anything.
+4. Stripe POSTs `checkout.session.completed` to
+   **`https://localspreads.com/stripe/webhook`**. The app verifies the
+   `Stripe-Signature` HMAC-SHA256 with `STRIPE_WEBHOOK_SECRET` (5-minute
+   tolerance), checks amount/currency against the order, then calls
+   `confirm_order()` — idempotent, so duplicate webhooks are harmless.
+   Bad signatures get HTTP 400.
+5. Safety: if `STRIPE_SECRET_KEY` is set but `STRIPE_WEBHOOK_SECRET` is not,
+   the pay button returns 503 — the app refuses to take money it cannot
+   confirm/activate.
+
+Tests (fake secret, stubbed HTTP, no network): `python3 test_stripe.py`.
+
+### Turning it on (Cory)
+
+1. In Stripe Dashboard → Developers → API keys, copy the **secret key**
+   (`sk_live_…`). Test first with `sk_test_…` if preferred.
+2. In Stripe Dashboard → Developers → Webhooks, add endpoint
+   `https://localspreads.com/stripe/webhook`, event
+   `checkout.session.completed`, and copy its **signing secret** (`whsec_…`).
+3. In Render → local-spreads service → Environment, add
+   `STRIPE_SECRET_KEY` and `STRIPE_WEBHOOK_SECRET` (and `BASE_URL` only if
+   the public URL ever differs). Enter values **only** in the Render
+   dashboard / secure entry — never in chat, never committed to git.
+4. Deploy/restart, then buy one $9 banner end-to-end and confirm it goes
+   live and the order shows `paid`/`stripe` in `/admin`. Refund that test
+   charge in Stripe if it was a live key.
 
 ## Deploying (later, not done yet)
 
@@ -80,9 +107,10 @@ To go live with Stripe (integration points are marked `TODO(stripe)` in
   `DATABASE_PATH`/`uploads` to attached storage. On hosts with ephemeral
   filesystems (e.g. plain Vercel functions) data would reset — prefer a
   small persistent-disk service, or migrate to Postgres + object storage.
-- Point **localspreads.com** at the host: it's currently a parked GoDaddy
-  page. In GoDaddy DNS, replace the parking records with the host's
-  A/CNAME records and enable HTTPS on the host. (Not done — Cory's call.)
+- **localspreads.com** DNS was pointed at Render on 2027-01-01 (GoDaddy
+  A `@` → 216.24.57.1, CNAME `www` → local-spreads.onrender.com; Render
+  custom domains added). Verify HTTPS is live before adding Stripe keys,
+  since the webhook endpoint depends on it.
 
 ## Later steps / known limits
 

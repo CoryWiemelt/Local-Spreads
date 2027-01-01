@@ -4,9 +4,10 @@
 Python 3.12 standard library only (http.server + sqlite3). No pip installs.
 Run:  python3 app.py            (PORT env var, default 8000)
 
-Payments: demo/test mode unless STRIPE_SECRET_KEY is set. See README.md —
-real Stripe Checkout + webhook is the documented integration point; no keys
-are invented here and no real charges happen in demo mode.
+Payments: demo/test mode unless STRIPE_SECRET_KEY is set. With keys set,
+buyers pay through Stripe Checkout (hosted page) and the signed
+/stripe/webhook confirms the order — never the success URL alone.
+See README.md. No keys are invented here; nothing charges in demo mode.
 """
 import base64
 import hashlib
@@ -17,10 +18,13 @@ import os
 import re
 import secrets
 import sqlite3
+import sys
 import time
+import urllib.error
+import urllib.request
 from datetime import date, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, quote_plus, urlparse
+from urllib.parse import parse_qs, quote_plus, urlencode, urlparse
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.environ.get("DATABASE_PATH", os.path.join(BASE, "local_spreads.db"))
@@ -29,6 +33,7 @@ PORT = int(os.environ.get("PORT", "8000"))
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", "localspreads-admin")
 STRIPE_SECRET_KEY = os.environ.get("STRIPE_SECRET_KEY", "")
 STRIPE_WEBHOOK_SECRET = os.environ.get("STRIPE_WEBHOOK_SECRET", "")
+BASE_URL = os.environ.get("BASE_URL", "https://localspreads.com").rstrip("/")
 DEMO_PAYMENTS = not STRIPE_SECRET_KEY
 
 PRICES = {  # cents
@@ -302,34 +307,168 @@ def submit(kind, f):
     finally:
         conn.close()
 
-def confirm_order(order_id):
-    """Mark an order paid and activate its item. Demo mode only calls this
-    from the test checkout; with live Stripe this is called by the webhook
-    after signature verification (see README)."""
+def confirm_order(order_id, provider_ref=""):
+    """Mark an order paid and activate its item. Idempotent: the status
+    flip is a single conditional UPDATE, so a duplicate webhook (or a
+    demo double-click) cannot re-activate or extend anything — item
+    dates are fixed at submission time. Demo mode calls this from the
+    test checkout; live Stripe calls it only from the signature-verified
+    webhook."""
     conn = db()
-    order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
-    if not order:
-        conn.close()
-        return False
-    if order["status"] != "paid":
-        conn.execute("UPDATE orders SET status='paid', paid_at=CURRENT_TIMESTAMP WHERE id=?",
-                     (order_id,))
-        table = {"food": "listings", "drink": "listings", "banner": "banners",
-                 "yearly": "yearly_plans"}[order["item_type"]]
-        conn.execute(f"UPDATE {table} SET status='approved' WHERE id=?", (order["item_id"],))
+    try:
+        order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+        if not order:
+            return False
+        cur = conn.execute(
+            "UPDATE orders SET status='paid', paid_at=CURRENT_TIMESTAMP,"
+            " provider_ref=CASE WHEN ?<>'' THEN ? ELSE provider_ref END"
+            " WHERE id=? AND status<>'paid'",
+            (provider_ref, provider_ref, order_id))
+        if cur.rowcount:
+            table = {"food": "listings", "drink": "listings", "banner": "banners",
+                     "yearly": "yearly_plans"}[order["item_type"]]
+            conn.execute(f"UPDATE {table} SET status='approved' WHERE id=?",
+                         (order["item_id"],))
         conn.commit()
-    conn.close()
-    return True
+        return True
+    finally:
+        conn.close()
+
+ORDER_LABELS = {"food": "Food special — 7 days", "drink": "Drink special — 7 days",
+                "banner": "Top banner — 7 days",
+                "yearly": "Yearly business plan — 1 year"}
 
 def order_summary(order_id):
     found = rows("SELECT * FROM orders WHERE id=?", (order_id,))
     if not found:
         return None
     order = found[0]
-    labels = {"food": "Food special — 7 days", "drink": "Drink special — 7 days",
-              "banner": "Top banner — 7 days", "yearly": "Yearly business plan — 1 year"}
-    order["label"] = labels.get(order["item_type"], order["item_type"])
+    order["label"] = ORDER_LABELS.get(order["item_type"], order["item_type"])
     return order
+
+# ---------------------------------------------------------------- stripe
+STRIPE_API = "https://api.stripe.com/v1"
+
+def stripe_checkout_params(order):
+    """Form fields for POST /v1/checkout/sessions (Stripe's form encoding
+    uses bracketed keys for nested objects). Amount comes from the order
+    row, which was priced from PRICES at submission — never from the
+    browser."""
+    label = ORDER_LABELS.get(order["item_type"], order["item_type"])
+    return {
+        "mode": "payment",
+        "success_url": f"{BASE_URL}/checkout/{order['id']}?success=1",
+        "cancel_url": f"{BASE_URL}/checkout/{order['id']}?canceled=1",
+        "client_reference_id": str(order["id"]),
+        "metadata[order_id]": str(order["id"]),
+        "metadata[item_type]": order["item_type"],
+        "payment_intent_data[metadata][order_id]": str(order["id"]),
+        "line_items[0][quantity]": "1",
+        "line_items[0][price_data][currency]": "usd",
+        "line_items[0][price_data][unit_amount]": str(order["amount_cents"]),
+        "line_items[0][price_data][product_data][name]": f"Local Spreads — {label}",
+    }
+
+def create_stripe_checkout_session(order, opener=None):
+    """Create a Stripe Checkout Session for an order; return its hosted
+    payment URL. Raises RuntimeError with a buyer-safe message on any
+    Stripe/network failure (details go to stderr, never the secret key)."""
+    data = urlencode(stripe_checkout_params(order)).encode()
+    req = urllib.request.Request(
+        f"{STRIPE_API}/checkout/sessions", data=data, method="POST",
+        headers={"Authorization": f"Bearer {STRIPE_SECRET_KEY}",
+                 "Content-Type": "application/x-www-form-urlencoded",
+                 # Same order retried within Stripe's idempotency window
+                 # returns the same session instead of piling up new ones.
+                 "Idempotency-Key": f"local-spreads-order-{order['id']}"})
+    open_fn = opener or urllib.request.urlopen
+    try:
+        with open_fn(req, timeout=30) as resp:
+            session = json.loads(resp.read().decode())
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode(errors="replace")[:500]
+        print(f"Stripe checkout session failed ({exc.code}): {detail}",
+              file=sys.stderr)
+        raise RuntimeError("Payment provider rejected the checkout. "
+                           "Please try again later.") from None
+    except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+        print(f"Stripe checkout session error: {exc}", file=sys.stderr)
+        raise RuntimeError("Could not reach the payment provider. "
+                           "Please try again.") from None
+    if not session.get("url"):
+        print(f"Stripe session missing url: {session.get('id')}", file=sys.stderr)
+        raise RuntimeError("Payment provider returned no checkout page.")
+    conn = db()
+    conn.execute("UPDATE orders SET provider='stripe', provider_ref=? WHERE id=?",
+                 (session.get("id", ""), order["id"]))
+    conn.commit()
+    conn.close()
+    return session["url"]
+
+def verify_stripe_signature(payload, header, secret, tolerance=300, now=None):
+    """Verify a Stripe-Signature header: 't=<unix>,v1=<hmac hex>' where
+    the HMAC-SHA256 is over b'<t>.<raw payload>'. Constant-time compare;
+    rejects timestamps outside the tolerance window (replay guard)."""
+    if not secret or not header:
+        return False
+    timestamp, signatures = None, []
+    for part in header.split(","):
+        key, _, value = part.strip().partition("=")
+        if key == "t":
+            timestamp = value
+        elif key == "v1":
+            signatures.append(value)
+    if not timestamp or not signatures:
+        return False
+    try:
+        ts = int(timestamp)
+    except ValueError:
+        return False
+    if abs((now if now is not None else time.time()) - ts) > tolerance:
+        return False
+    signed = timestamp.encode() + b"." + payload
+    expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
+    return any(hmac.compare_digest(expected, sig) for sig in signatures)
+
+def handle_stripe_webhook(payload, signature_header):
+    """Returns (http_status, json_dict). Only a signature-verified
+    checkout.session.completed with matching amount/currency confirms
+    an order; everything else is acknowledged or rejected without
+    touching orders."""
+    if not STRIPE_WEBHOOK_SECRET:
+        return 501, {"error": "Stripe not configured."}
+    if not verify_stripe_signature(payload, signature_header,
+                                   STRIPE_WEBHOOK_SECRET):
+        return 400, {"error": "Invalid signature."}
+    try:
+        event = json.loads(payload.decode())
+    except ValueError:
+        return 400, {"error": "Invalid JSON."}
+    if event.get("type") != "checkout.session.completed":
+        return 200, {"received": True, "ignored": event.get("type", "")}
+    session = (event.get("data") or {}).get("object") or {}
+    if session.get("payment_status") not in (None, "paid"):
+        return 200, {"received": True, "ignored": "not paid"}
+    raw_id = (session.get("metadata") or {}).get("order_id") \
+        or session.get("client_reference_id") or ""
+    try:
+        order_id = int(raw_id)
+    except (TypeError, ValueError):
+        return 400, {"error": "Missing order reference."}
+    order = order_summary(order_id)
+    if not order:
+        return 400, {"error": "Unknown order."}
+    if session.get("amount_total") is not None and \
+            int(session["amount_total"]) != order["amount_cents"]:
+        print(f"Stripe amount mismatch for order {order_id}: "
+              f"{session['amount_total']} != {order['amount_cents']}",
+              file=sys.stderr)
+        return 400, {"error": "Amount mismatch."}
+    if session.get("currency") not in (None, "usd"):
+        return 400, {"error": "Currency mismatch."}
+    confirm_order(order_id, provider_ref=session.get("id", ""))
+    return 200, {"received": True, "order_id": order_id}
+
 
 # ---------------------------------------------------------------- front end
 CSS = """
@@ -648,7 +787,7 @@ and where to stay.</p>
 <script>{JS}</script><script>{JS_FORMS}</script>
 </body></html>"""
 
-def checkout_page(order):
+def checkout_page(order, notice=""):
     amount = order["amount_cents"] / 100
     if order["status"] == "paid":
         body = ('<p class="ok">Paid — your post is live.</p>'
@@ -662,10 +801,19 @@ def checkout_page(order):
         <form method="post" action="/checkout/{order['id']}/confirm">
         <button class="btn solid" type="submit">Publish (test mode)</button></form>"""
     else:
-        # TODO(stripe): create a Stripe Checkout Session here with
-        # STRIPE_SECRET_KEY, success_url back to this page, and confirm the
-        # order from the signed webhook (STRIPE_WEBHOOK_SECRET) — see README.
-        body = "<p>Stripe checkout is configured but not yet wired in this build.</p>"
+        note = ""
+        if notice == "success":
+            note = ('<p class="ok">Payment received — confirming with Stripe. '
+                    'Refresh in a few seconds; your post goes live as soon '
+                    'as confirmation lands.</p>')
+        elif notice == "canceled":
+            note = '<p class="muted">Checkout canceled — no charge was made.</p>'
+        body = f"""{note}<p><b>{html.escape(order['label'])}</b></p>
+        <p>Total due: <b>${amount:.2f}</b></p>
+        <p class="muted">You will pay on Stripe's secure checkout page.
+        Your post goes live once Stripe confirms payment.</p>
+        <form method="post" action="/checkout/{order['id']}/pay">
+        <button class="btn solid" type="submit">Pay ${amount:.2f} with Stripe</button></form>"""
     return f"""<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Checkout — Local Spreads</title><style>{CSS}</style></head><body><main>
@@ -790,7 +938,11 @@ class Handler(BaseHTTPRequestHandler):
                 order = order_summary(int(path.split("/")[2]))
             except Exception:
                 order = None
-            self.send_body(checkout_page(order) if order else "Order not found.",
+            query = parse_qs(urlparse(self.path).query)
+            notice = ("success" if "success" in query
+                      else "canceled" if "canceled" in query else "")
+            self.send_body(checkout_page(order, notice) if order
+                           else "Order not found.",
                            status=200 if order else 404)
         elif path.startswith("/uploads/"):
             name = os.path.basename(path)
@@ -832,18 +984,38 @@ class Handler(BaseHTTPRequestHandler):
                 if order_id:
                     out["checkout_url"] = f"/checkout/{order_id}"
                 return self.send_json(out)
+            if path.startswith("/checkout/") and path.endswith("/pay"):
+                if DEMO_PAYMENTS:
+                    return self.send_body("Demo mode — use the test publish "
+                                          "button.", status=501)
+                if not STRIPE_WEBHOOK_SECRET:
+                    # Never take money we cannot confirm/activate.
+                    return self.send_body(
+                        "Payments are not fully configured yet. "
+                        "Please try again later.", status=503)
+                order = order_summary(int(path.split("/")[2]))
+                if not order:
+                    return self.send_body("Order not found.", status=404)
+                if order["status"] == "paid":
+                    return self.send_body(checkout_page(order))
+                try:
+                    url = create_stripe_checkout_session(order)
+                except RuntimeError as exc:
+                    return self.send_body(str(exc), status=502)
+                return self.send_body("", status=303,
+                                      extra={"Location": url})
             if path.startswith("/checkout/") and path.endswith("/confirm"):
                 if not DEMO_PAYMENTS:
-                    return self.send_body("Live checkout not wired yet.", status=501)
+                    return self.send_body("Use the Stripe pay button.",
+                                          status=501)
                 order_id = int(path.split("/")[2])
                 if not confirm_order(order_id):
                     return self.send_body("Order not found.", status=404)
                 return self.send_body(checkout_page(order_summary(order_id)))
             if path == "/stripe/webhook":
-                # Integration point: verify Stripe-Signature with
-                # STRIPE_WEBHOOK_SECRET, then confirm_order(order_id) on
-                # checkout.session.completed. Not active without keys.
-                return self.send_json({"error": "Stripe not configured."}, 501)
+                status, out = handle_stripe_webhook(
+                    raw, self.headers.get("Stripe-Signature", ""))
+                return self.send_json(out, status)
             form = parse_qs(raw.decode())
             if path == "/admin/login":
                 if hmac.compare_digest(form.get("password", [""])[0], ADMIN_PASSWORD):
@@ -864,7 +1036,7 @@ def main():
     init_db()
     server = ThreadingHTTPServer(("0.0.0.0", PORT), Handler)
     print(f"Local Spreads on http://0.0.0.0:{PORT} "
-          f"({'demo payments' if DEMO_PAYMENTS else 'Stripe keys present'})")
+          f"({'demo payments' if DEMO_PAYMENTS else 'Stripe Checkout live'})")
     server.serve_forever()
 
 if __name__ == "__main__":
