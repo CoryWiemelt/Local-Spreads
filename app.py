@@ -40,7 +40,7 @@ PAYMENT_LINKS = {  # public Stripe Payment Link URLs (not secrets)
     "special": os.environ.get("STRIPE_LINK_SPECIAL",
         "https://buy.stripe.com/3cI7sMg3h2eAaXdfwV6Ri0c"),
     "yearly": os.environ.get("STRIPE_LINK_YEARLY",
-        "https://buy.stripe.com/5kQfZi9EPh2G1mH8ZJ6Ri0d"),
+        "https://buy.stripe.com/00w00k9ET5qM4yP5Wl6Ri0e"),
 }
 DEMO_PAYMENTS = not (STRIPE_SECRET_KEY or all(PAYMENT_LINKS.values()))
 
@@ -95,6 +95,8 @@ CREATE TABLE IF NOT EXISTS yearly_plans(
   id INTEGER PRIMARY KEY, venue TEXT NOT NULL, city TEXT DEFAULT '',
   state TEXT DEFAULT 'Illinois', email TEXT DEFAULT '', start_date TEXT,
   expiry_date TEXT, status TEXT DEFAULT 'pending',
+  stripe_subscription_id TEXT DEFAULT '', stripe_customer_id TEXT DEFAULT '',
+  last_invoice_id TEXT DEFAULT '',
   created_at TEXT DEFAULT CURRENT_TIMESTAMP);
 CREATE TABLE IF NOT EXISTS orders(
   id INTEGER PRIMARY KEY, item_type TEXT NOT NULL, item_id INTEGER NOT NULL,
@@ -138,6 +140,11 @@ def init_db():
     os.makedirs(UPLOAD_DIR, exist_ok=True)
     conn = db()
     conn.executescript(SCHEMA)
+    # Migration for DBs created before recurring yearly plans.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(yearly_plans)")}
+    for col in ("stripe_subscription_id", "stripe_customer_id", "last_invoice_id"):
+        if col not in cols:
+            conn.execute(f"ALTER TABLE yearly_plans ADD COLUMN {col} TEXT DEFAULT ''")
     if conn.execute("SELECT COUNT(*) FROM venues").fetchone()[0] == 0:
         for name, kind, cat, city, addr, phone, desc in SEED_VENUES:
             conn.execute(
@@ -340,6 +347,13 @@ def confirm_order(order_id, provider_ref=""):
                      "yearly": "yearly_plans"}[order["item_type"]]
             conn.execute(f"UPDATE {table} SET status='approved' WHERE id=?",
                          (order["item_id"],))
+            if order["item_type"] == "yearly":
+                today = date.today()
+                conn.execute(
+                    "UPDATE yearly_plans SET start_date=?, expiry_date=? WHERE id=?",
+                    (today.isoformat(),
+                     (today + timedelta(days=365)).isoformat(),
+                     order["item_id"]))
         conn.commit()
         return True
     finally:
@@ -347,7 +361,7 @@ def confirm_order(order_id, provider_ref=""):
 
 ORDER_LABELS = {"food": "Food special — 7 days", "drink": "Drink special — 7 days",
                 "banner": "Top banner — 7 days",
-                "yearly": "Yearly business plan — 1 year"}
+                "yearly": "Yearly business plan — renews yearly until cancelled"}
 
 def order_summary(order_id):
     found = rows("SELECT * FROM orders WHERE id=?", (order_id,))
@@ -366,8 +380,8 @@ def stripe_checkout_params(order):
     row, which was priced from PRICES at submission — never from the
     browser."""
     label = ORDER_LABELS.get(order["item_type"], order["item_type"])
-    return {
-        "mode": "payment",
+    params = {
+        "mode": "subscription" if order["item_type"] == "yearly" else "payment",
         "success_url": f"{BASE_URL}/checkout/{order['id']}?success=1",
         "cancel_url": f"{BASE_URL}/checkout/{order['id']}?canceled=1",
         "client_reference_id": str(order["id"]),
@@ -379,6 +393,12 @@ def stripe_checkout_params(order):
         "line_items[0][price_data][unit_amount]": str(order["amount_cents"]),
         "line_items[0][price_data][product_data][name]": f"Local Spreads — {label}",
     }
+    if order["item_type"] == "yearly":
+        # Recurring until cancelled (API-checkout fallback; the live path
+        # is a subscription Payment Link in STRIPE_LINK_YEARLY).
+        params["line_items[0][price_data][recurring][interval]"] = "year"
+        params["subscription_data[metadata][order_id]"] = str(order["id"])
+    return params
 
 def create_stripe_checkout_session(order, opener=None):
     """Create a Stripe Checkout Session for an order; return its hosted
@@ -441,11 +461,29 @@ def verify_stripe_signature(payload, header, secret, tolerance=300, now=None):
     expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
     return any(hmac.compare_digest(expected, sig) for sig in signatures)
 
+def _plan_by_subscription(sub_id):
+    if not sub_id:
+        return None
+    found = rows("SELECT * FROM yearly_plans WHERE stripe_subscription_id=?",
+                 (sub_id,))
+    return found[0] if found else None
+
 def handle_stripe_webhook(payload, signature_header):
-    """Returns (http_status, json_dict). Only a signature-verified
-    checkout.session.completed with matching amount/currency confirms
-    an order; everything else is acknowledged or rejected without
-    touching orders."""
+    """Returns (http_status, json_dict). Signature-verified events only.
+
+    - checkout.session.completed: confirms the order named by
+      metadata.order_id / client_reference_id (amount + currency checked).
+      For the yearly plan (a subscription Payment Link) this also stores
+      the Stripe subscription/customer ids and sets expiry +1 year.
+    - invoice.paid: a renewal. Invoices carry no client_reference_id, so
+      the plan is found by subscription id stored at checkout; expiry
+      extends to the invoice line period end (or +365 days). Duplicate
+      delivery of the same invoice is a no-op (last_invoice_id).
+    - customer.subscription.deleted: subscription ended (cancelled and
+      period over, or immediate cancel) -> plan status 'cancelled'.
+      A cancel-at-period-end keeps the plan approved until then; Stripe
+      sends .deleted when access should actually end.
+    Everything else is acknowledged and ignored."""
     if not STRIPE_WEBHOOK_SECRET:
         return 501, {"error": "Stripe not configured."}
     if not verify_stripe_signature(payload, signature_header,
@@ -455,9 +493,70 @@ def handle_stripe_webhook(payload, signature_header):
         event = json.loads(payload.decode())
     except ValueError:
         return 400, {"error": "Invalid JSON."}
-    if event.get("type") != "checkout.session.completed":
-        return 200, {"received": True, "ignored": event.get("type", "")}
-    session = (event.get("data") or {}).get("object") or {}
+    etype = event.get("type", "")
+    obj = (event.get("data") or {}).get("object") or {}
+
+    if etype == "invoice.paid":
+        # Newer Stripe API: subscription under parent.subscription_details.
+        sub_id = obj.get("subscription") or (
+            ((obj.get("parent") or {}).get("subscription_details") or {})
+            .get("subscription"))
+        plan = _plan_by_subscription(sub_id)
+        if not plan:
+            return 200, {"received": True, "ignored": "unknown subscription"}
+        if obj.get("currency") not in (None, "usd"):
+            return 400, {"error": "Currency mismatch."}
+        if obj.get("amount_paid") is not None and \
+                int(obj["amount_paid"]) != PRICES["yearly"]:
+            print(f"Stripe renewal amount mismatch for plan {plan['id']}: "
+                  f"{obj['amount_paid']} != {PRICES['yearly']}", file=sys.stderr)
+            return 400, {"error": "Amount mismatch."}
+        if plan.get("last_invoice_id") and \
+                plan["last_invoice_id"] == obj.get("id"):
+            return 200, {"received": True, "duplicate": True}
+        # First invoice arrives with checkout.session.completed, which
+        # already set expiry; only extend on actual renewals.
+        if obj.get("billing_reason") == "subscription_cycle":
+            expiry = None
+            lines = ((obj.get("lines") or {}).get("data") or [])
+            if lines:
+                end_ts = ((lines[0].get("period") or {}).get("end"))
+                if end_ts:
+                    expiry = date.fromtimestamp(int(end_ts)).isoformat()
+            if not expiry:
+                base = date.today()
+                try:
+                    base = max(base, date.fromisoformat(plan["expiry_date"]))
+                except Exception:
+                    pass
+                expiry = (base + timedelta(days=365)).isoformat()
+            conn = db()
+            conn.execute(
+                "UPDATE yearly_plans SET status='approved', expiry_date=?,"
+                " last_invoice_id=? WHERE id=?",
+                (expiry, obj.get("id", ""), plan["id"]))
+            conn.commit(); conn.close()
+            return 200, {"received": True, "renewed_plan_id": plan["id"],
+                         "expiry_date": expiry}
+        conn = db()
+        conn.execute("UPDATE yearly_plans SET last_invoice_id=? WHERE id=?",
+                     (obj.get("id", ""), plan["id"]))
+        conn.commit(); conn.close()
+        return 200, {"received": True, "plan_id": plan["id"]}
+
+    if etype == "customer.subscription.deleted":
+        plan = _plan_by_subscription(obj.get("id"))
+        if plan:
+            conn = db()
+            conn.execute("UPDATE yearly_plans SET status='cancelled' WHERE id=?",
+                         (plan["id"],))
+            conn.commit(); conn.close()
+            return 200, {"received": True, "cancelled_plan_id": plan["id"]}
+        return 200, {"received": True, "ignored": "unknown subscription"}
+
+    if etype != "checkout.session.completed":
+        return 200, {"received": True, "ignored": etype}
+    session = obj
     if session.get("payment_status") not in (None, "paid"):
         return 200, {"received": True, "ignored": "not paid"}
     raw_id = (session.get("metadata") or {}).get("order_id") \
@@ -478,6 +577,14 @@ def handle_stripe_webhook(payload, signature_header):
     if session.get("currency") not in (None, "usd"):
         return 400, {"error": "Currency mismatch."}
     confirm_order(order_id, provider_ref=session.get("id", ""))
+    if order["item_type"] == "yearly":
+        conn = db()
+        conn.execute(
+            "UPDATE yearly_plans SET stripe_subscription_id=?,"
+            " stripe_customer_id=? WHERE id=?",
+            (session.get("subscription") or "",
+             session.get("customer") or "", order["item_id"]))
+        conn.commit(); conn.close()
     return 200, {"received": True, "order_id": order_id}
 
 
@@ -635,6 +742,14 @@ function render(){
   <p>Promote your business or event at the top of Local Spreads.</p>
   <span class="btn">Advertise here</span>`;
  const el=$('content');
+ $('hero').style.display=tab==='discover'?'':'none';
+ const PH={discover:'City, state, or ZIP — try Grafton or Alton, IL',
+  restaurants:'Search restaurants & bars by name or town',
+  stays:'Search places to stay by name or town',
+  services:'Search services — plumbing, salon, auto…',
+  shops:'Search shops by name or town',
+  bands:'Search by band, genre, or town',saved:'Search your saved places'};
+ $('q').placeholder=PH[tab]||PH.discover;
  if(tab==='discover'){
   let items=DATA.listings.filter(l=>inWindow(l)&&(catFilter==='all'||l.kind===catFilter)
     &&matchQ(l.headline,l.venue,l.city,l.state,l.details));
@@ -647,8 +762,8 @@ function render(){
     onclick="catFilter='${v}';render()">${t}</button>`).join('')}</div>
   <div class="grid">${items.map(listingCard).join('')||'<p class="muted">Nothing listed here yet.</p>'}</div>`;
  }else if(['restaurants','stays','services','shops'].includes(tab)){
-  const SRC={restaurants:[DATA.venues,'Restaurants & bars','No places found — try another town.'],
-   stays:[DATA.stays,'Places to Stay','No places found — try another town.'],
+  const SRC={restaurants:[DATA.venues,'Restaurants & bars','No restaurants or bars listed yet.'],
+   stays:[DATA.stays,'Places to Stay','No places to stay listed yet.'],
    services:[DATA.services||[],'Local Services','No services listed yet — add your business free with List or advertise.'],
    shops:[DATA.shops||[],'Shops','No shops listed yet — add your business free with List or advertise.']};
   const[src,title,empty]=SRC[tab];
@@ -657,22 +772,21 @@ function render(){
   <div class="grid">${list.map(venueCard).join('')||`<p class="muted">${query?'No matches — try another town.':empty}</p>`}</div>`;
  }else if(tab==='bands'){
   const list=DATA.bands.filter(b=>matchQ(b.name,b.genre,b.city,b.state));
-  el.innerHTML=`<h2 class="sec">Find a band</h2>
-  <div class="searchcard"><input id="bandq" placeholder="Search by band or genre"
-   value="${esc(query)}" oninput="query=this.value;render();const i=$('bandq');
-   i.focus();i.setSelectionRange(i.value.length,i.value.length)"></div>
-  <div class="grid">${list.map(bandCard).join('')||'<p class="muted">No bands found.</p>'}</div>`;
+  el.innerHTML=`<h2 class="sec">Bands</h2>
+  <div class="grid">${list.map(bandCard).join('')||`<p class="muted">${query?'No bands match that search.':'No bands listed yet — add yours free with List or advertise.'}</p>`}</div>`;
  }else if(tab==='saved'){
-  const vs=allVenues().filter(v=>isSaved('venue',v.id));
-  const bs=DATA.bands.filter(b=>isSaved('band',b.id));
+  const vs=allVenues().filter(v=>isSaved('venue',v.id)
+    &&matchQ(v.name,v.city,v.state,v.category));
+  const bs=DATA.bands.filter(b=>isSaved('band',b.id)
+    &&matchQ(b.name,b.genre,b.city,b.state));
   el.innerHTML=`<h2 class="sec">Saved</h2>`+((vs.length||bs.length)
    ?`<div class="grid">${vs.map(venueCard).join('')}${bs.map(bandCard).join('')}</div>`
-   :`<p class="muted">Nothing saved yet. Tap the heart on a place or band and it will
-     show up here on this device.</p>`);
+   :`<p class="muted">${query?'Nothing saved matches that search.':
+     'Nothing saved yet. Tap the heart on a place or band and it will show up here on this device.'}</p>`);
  }
 }
-function setTab(t){tab=t;render();window.scrollTo({top:0,behavior:'smooth'});}
-function doSearch(){query=$('q').value.trim();if(tab==='saved'||tab==='bands')tab='discover';render();}
+function setTab(t){tab=t;query='';const q=$('q');if(q)q.value='';render();window.scrollTo({top:0,behavior:'smooth'});}
+function doSearch(){query=$('q').value.trim();render();}
 async function load(){DATA=await(await fetch('/api/data')).json();render();}
 load();
 """
@@ -683,7 +797,7 @@ const OPTIONS=[
  ['show','Post a live show','Free'],['food','Post a food special','$5.00 for 7 days'],
  ['drink','Post a drink special','$5.00 for 7 days'],
  ['banner','Advertise in the top banner','$9.00 for 7 days'],
- ['yearly','Yearly business plan','$99.00 per year']];
+ ['yearly','Yearly business plan','$99/year, renews until cancelled']];
 function listOrAdvertise(){openModal(`<h2>List or advertise</h2>
  <p class="muted">Free listings go live right away. Paid posts show the price
  before checkout.</p>`+OPTIONS.map(([k,t,p])=>
@@ -737,7 +851,8 @@ function showForm(kind){
   <label>Details</label><textarea name="details" rows="3" maxlength="1000"></textarea>
   ${dates()}${photoField()}`,
  yearly:`<h2>Yearly business plan</h2><p class="muted">$99.00 per year — unlimited
-  specials and live shows for one venue.</p>
+  specials and live shows for one venue. Renews automatically each year
+  until you cancel.</p>
   <label>Venue name *</label><input name="venue" required maxlength="120">
   <label>City *</label><input name="city" required maxlength="80">${stateSelect()}
   <label>Email *</label><input name="email" type="email" required maxlength="160">`};
@@ -779,7 +894,7 @@ def homepage():
         banner_close = "</a>"
     return f"""<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Local Spreads — Restaurants, Specials &amp; Live Music</title>
+<title>Local Spreads — Restaurants, Specials, Live Music, Services &amp; Shops</title>
 <style>{CSS}</style></head><body>
 <header><div class="logo"><span class="dot">◎</span> LOCAL <span class="sp">SPREADS</span></div>
 <nav>
@@ -795,19 +910,17 @@ def homepage():
 <main>
 {banner_open}<div class="eyebrow">Your business here</div>
 <h2>Put your special in the spotlight</h2>{banner_close}
-<section class="hero"><div class="eyebrow">Restaurants · Specials · Live Music · Services · Shops</div>
+<section class="hero" id="hero"><div class="eyebrow">Restaurants · Specials · Live Music · Services · Shops</div>
 <h1>Find local restaurants, <span class="hl">daily specials, and live music.</span></h1>
 <p>Search any U.S. town for places to eat and drink, what's on special, who's playing,
-where to stay, and local services and shops.</p>
-<div class="searchcard"><div class="eyebrow">Where to?</div>
-<h2 style="margin:6px 0">Search anywhere in the U.S.</h2>
-<input id="q" placeholder="City, state, or ZIP — try Grafton or Alton, IL"
- onkeydown="if(event.key==='Enter')doSearch()">
-<button class="btn solid" onclick="doSearch()">Find places</button></div></section>
+where to stay, and local services and shops.</p></section>
+<div class="searchcard"><input id="q" placeholder="City, state, or ZIP — try Grafton or Alton, IL"
+ onkeydown="if(event.key==='Enter')doSearch()" oninput="doSearch()">
+<button class="btn solid" onclick="doSearch()">Search</button></div>
 <section id="content"></section>
 </main>
 <footer><div class="logo"><span class="dot">◎</span> LOCAL <span class="sp">SPREADS</span></div>
-<p class="muted">Restaurants, specials, and live music across the U.S.</p>
+<p class="muted">Restaurants, specials, live music, services, and shops across the U.S.</p>
 <button class="btn" onclick="listOrAdvertise()">List or advertise</button></footer>
 <div class="modal" id="modal" onclick="if(event.target===this)closeModal()">
 <div class="sheet" id="sheet"></div></div>
@@ -836,8 +949,11 @@ def checkout_page(order, notice=""):
                     'as confirmation lands.</p>')
         elif notice == "canceled":
             note = '<p class="muted">Checkout canceled — no charge was made.</p>'
+        recur = ('<p class="muted">This is a subscription: $99.00 charged '
+                 'today and automatically each year until you cancel.</p>'
+                 if order["item_type"] == "yearly" else "")
         body = f"""{note}<p><b>{html.escape(order['label'])}</b></p>
-        <p>Total due: <b>${amount:.2f}</b></p>
+        <p>Total due today: <b>${amount:.2f}</b></p>{recur}
         <p class="muted">You will pay on Stripe's secure checkout page.
         Your post goes live once Stripe confirms payment.</p>
         <form method="post" action="/checkout/{order['id']}/pay">
@@ -866,6 +982,10 @@ def admin_page(msg=""):
         for it in items:
             name = it.get("headline") or it.get("name") or it.get("venue") or ""
             extra = ""
+            if kind == "yearly_plans":
+                extra = (f" <span class='muted'>expires "
+                         f"{html.escape(str(it.get('expiry_date') or ''))}"
+                         f"{' · subscription on file' if it.get('stripe_subscription_id') else ''}</span>")
             if kind == "banners":
                 extra = f"""<form method="post" action="/admin/action" style="display:inline">
                 <input type="hidden" name="kind" value="banners">

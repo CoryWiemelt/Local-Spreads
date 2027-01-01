@@ -164,4 +164,83 @@ status, _ = app.handle_stripe_webhook(ypayload, signed(ypayload))
 check("valid yearly webhook confirms $99 plan",
       status == 200 and app.order_summary(yearly_order)["status"] == "paid")
 
+# --- recurring yearly subscription ---------------------------------------
+yorder = app.order_summary(yearly_order)
+yparams = app.stripe_checkout_params(yorder)
+check("yearly API checkout is a yearly subscription",
+      yparams["mode"] == "subscription"
+      and yparams["line_items[0][price_data][recurring][interval]"] == "year"
+      and yparams["subscription_data[metadata][order_id]"] == str(yearly_order))
+
+_, sub_order = app.submit("yearly", {
+    "venue": "Sub Bar", "city": "Grafton", "email": "s@b.com"})
+sub_event = json.dumps({
+    "type": "checkout.session.completed",
+    "data": {"object": {
+        "id": "cs_sub_1", "payment_status": "paid", "mode": "subscription",
+        "amount_total": 9900, "currency": "usd",
+        "client_reference_id": str(sub_order), "metadata": {},
+        "subscription": "sub_TEST123", "customer": "cus_TEST123"}}}).encode()
+status, _ = app.handle_stripe_webhook(sub_event, signed(sub_event))
+plan = app.rows("SELECT * FROM yearly_plans WHERE id=?",
+                (app.order_summary(sub_order)["item_id"],))[0]
+check("subscription checkout confirms + stores subscription id",
+      status == 200 and plan["status"] == "approved"
+      and plan["stripe_subscription_id"] == "sub_TEST123"
+      and plan["stripe_customer_id"] == "cus_TEST123")
+first_expiry = plan["expiry_date"]
+
+def invoice_event(inv_id, reason, period_end=None):
+    line = {"period": {"end": period_end}} if period_end else {}
+    return json.dumps({
+        "type": "invoice.paid",
+        "data": {"object": {
+            "id": inv_id, "subscription": "sub_TEST123",
+            "amount_paid": 9900, "currency": "usd",
+            "billing_reason": reason,
+            "lines": {"data": [line]}}}}).encode()
+
+# First invoice (subscription_create) must not double-extend.
+ev = invoice_event("in_first", "subscription_create")
+status, _ = app.handle_stripe_webhook(ev, signed(ev))
+plan = app.rows("SELECT * FROM yearly_plans WHERE id=?", (plan["id"],))[0]
+check("first invoice does not double-extend expiry",
+      status == 200 and plan["expiry_date"] == first_expiry)
+# Renewal extends to the invoice period end; duplicate is a no-op.
+import datetime as _dt
+renew_end = int(_dt.datetime(2029, 1, 1, tzinfo=_dt.timezone.utc).timestamp())
+ev = invoice_event("in_renew1", "subscription_cycle", renew_end)
+status, out = app.handle_stripe_webhook(ev, signed(ev))
+plan = app.rows("SELECT * FROM yearly_plans WHERE id=?", (plan["id"],))[0]
+check("renewal invoice extends expiry to period end",
+      status == 200 and plan["expiry_date"] in ("2028-12-31", "2029-01-01")
+      and plan["status"] == "approved")
+status, out = app.handle_stripe_webhook(ev, signed(ev))
+check("duplicate renewal invoice is a no-op",
+      status == 200 and out.get("duplicate") is True)
+# Unknown subscription renewal is acknowledged, nothing touched.
+ev = json.dumps({"type": "invoice.paid", "data": {"object": {
+    "id": "in_x", "subscription": "sub_NOPE", "amount_paid": 9900,
+    "currency": "usd", "billing_reason": "subscription_cycle",
+    "lines": {"data": []}}}}).encode()
+status, out = app.handle_stripe_webhook(ev, signed(ev))
+check("unknown subscription invoice ignored",
+      status == 200 and "ignored" in out)
+# Cancellation ending marks the plan cancelled.
+ev = json.dumps({"type": "customer.subscription.deleted",
+                 "data": {"object": {"id": "sub_TEST123"}}}).encode()
+status, _ = app.handle_stripe_webhook(ev, signed(ev))
+plan = app.rows("SELECT * FROM yearly_plans WHERE id=?", (plan["id"],))[0]
+check("subscription.deleted cancels plan",
+      status == 200 and plan["status"] == "cancelled")
+
+# --- category tabs are clean ---------------------------------------------
+home = app.homepage()
+check("hero has id and is toggled by tab",
+      'id="hero"' in home and "$('hero').style.display" in home
+      and "tab==='discover'" in home)
+check("search stays outside hero and filters current tab",
+      home.index('id="hero"') < home.index('id="q"')
+      and "tab='discover';render" not in home)
+
 print(f"\n{len(passed)} checks passed")
